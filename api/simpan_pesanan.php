@@ -18,9 +18,11 @@ if (!verify_csrf($_POST['csrf_token'] ?? null)) {
 }
 
 $user = current_user();
-if (!in_array($user['role'] ?? '', ['pelayan', 'admin'], true)) {
+$role = (string)($user['role'] ?? '');
+// Owner memegang kendali penuh dan dapat mengambil alih meja kasir.
+if (!in_array($role, ['kasir', 'owner'], true)) {
     http_response_code(403);
-    echo json_encode(['success' => false, 'message' => 'Hanya pelayan yang dapat membuat pesanan.'], JSON_UNESCAPED_UNICODE);
+    echo json_encode(['success' => false, 'message' => 'Pesanan baru dibuat oleh kasir atau Owner.'], JSON_UNESCAPED_UNICODE);
     exit;
 }
 
@@ -30,10 +32,10 @@ $tipePesanan = ($_POST['tipe_pesanan'] ?? 'dine_in') === 'takeaway' ? 'takeaway'
 $mejaId = (int)($_POST['meja_id'] ?? 0);
 $catatan = trim((string)($_POST['catatan'] ?? ''));
 $namaPelanggan = sanitize_pelanggan($_POST['nama_pelanggan'] ?? '');
-$logNote = $catatan !== '' ? $catatan : '';
-if ($namaPelanggan !== '') {
-    $logNote = $logNote !== '' ? 'Pelanggan: ' . $namaPelanggan . ' · ' . $logNote : 'Pelanggan: ' . $namaPelanggan;
-}
+$metode = in_array($_POST['metode'] ?? '', ['tunai', 'qris', 'transfer'], true) ? (string)$_POST['metode'] : 'tunai';
+$jumlahBayar = (float)($_POST['jumlah_bayar'] ?? 0);
+$diskonPersen = (float)($_POST['diskon_persen'] ?? 0);
+
 if (!$items) {
     http_response_code(422);
     echo json_encode(['success' => false, 'message' => 'Keranjang masih kosong.'], JSON_UNESCAPED_UNICODE);
@@ -50,93 +52,29 @@ if ($tipePesanan === 'dine_in' && $mejaId < 1) {
     exit;
 }
 
-$editId = (int)($_POST['edit_id'] ?? 0);
 $pdo = db();
-if ($editId > 0) {
-    if (!database_ready($pdo)) {
-        $updated = demo_update_order($editId, ['items' => $items, 'tipe_pesanan' => $tipePesanan, 'meja_id' => $mejaId ?: null, 'catatan' => $catatan, 'nama_pelanggan' => $namaPelanggan]);
-        if (!$updated) {
-            http_response_code(422);
-            echo json_encode(['success' => false, 'message' => 'Pesanan tidak dapat diubah pada status saat ini.'], JSON_UNESCAPED_UNICODE);
-            exit;
-        }
-        echo json_encode(['success' => true, 'message' => 'Perubahan pesanan demo berhasil disimpan.', 'redirect' => url('pelayan/pesanan_aktif.php')], JSON_UNESCAPED_UNICODE);
-        exit;
-    }
-    $editTransaction = false;
-    try {
-        $pdo->beginTransaction();
-        $editTransaction = true;
-        $orderStatement = $pdo->prepare('SELECT * FROM pesanan WHERE id=? FOR UPDATE');
-        $orderStatement->execute([$editId]);
-        $existingOrder = $orderStatement->fetch();
-        if (!$existingOrder || (int)$existingOrder['pelayan_id'] !== (int)$user['id'] || !in_array($existingOrder['status'], ['Baru', 'Diterima'], true)) {
-            throw new RuntimeException('Pesanan tidak dapat diubah pada status saat ini.');
-        }
-        $oldDetails = $pdo->prepare('SELECT menu_id, qty FROM detail_pesanan WHERE pesanan_id=?');
-        $oldDetails->execute([$editId]);
-        foreach ($oldDetails->fetchAll() as $oldItem) {
-            $pdo->prepare('UPDATE menu SET stok=stok+? WHERE id=?')->execute([(int)$oldItem['qty'], (int)$oldItem['menu_id']]);
-        }
-        if ($tipePesanan === 'dine_in' && (int)($existingOrder['meja_id'] ?? 0) !== $mejaId) {
-            if ($existingOrder['meja_id']) $pdo->prepare('UPDATE meja SET status="tersedia" WHERE id=?')->execute([(int)$existingOrder['meja_id']]);
-            $checkTable = $pdo->prepare('SELECT id FROM meja WHERE id=? AND status="tersedia" FOR UPDATE');
-            $checkTable->execute([$mejaId]);
-            if (!$checkTable->fetch()) throw new RuntimeException('Meja baru sudah terisi.');
-        }
-        $menuStatement = $pdo->prepare('SELECT id, kode, nama, harga, stok, tipe FROM menu WHERE id=? AND is_tersedia=1 FOR UPDATE');
-        $updateStock = $pdo->prepare('UPDATE menu SET stok=stok-? WHERE id=? AND stok>=?');
-        $validItems = [];
-        $total = 0;
-        $hasCafeItem = false;
-        foreach ($items as $raw) {
-            $menuId = (int)($raw['menu_id'] ?? 0);
-            $qty = max(1, min(99, (int)($raw['qty'] ?? 1)));
-            $menuStatement->execute([$menuId]);
-            $menu = $menuStatement->fetch();
-            if (!$menu || (int)$menu['stok'] < $qty) throw new RuntimeException('Menu tidak tersedia atau stok tidak mencukupi.');
-            $subtotal = (float)$menu['harga'] * $qty;
-            $total += $subtotal;
-            $hasCafeItem = $hasCafeItem || $menu['tipe'] === 'cafe';
-            $validItems[] = ['menu' => $menu, 'qty' => $qty, 'subtotal' => $subtotal, 'note' => trim((string)($raw['catatan_item'] ?? ''))];
-        }
-        $pdo->prepare('DELETE FROM detail_pesanan WHERE pesanan_id=?')->execute([$editId]);
-        $detail = $pdo->prepare('INSERT INTO detail_pesanan (pesanan_id, menu_id, qty, harga_satuan, subtotal, catatan_item, status_item) VALUES (?, ?, ?, ?, ?, ?, ?)');
-        foreach ($validItems as $item) {
-            $detail->execute([$editId, $item['menu']['id'], $item['qty'], $item['menu']['harga'], $item['subtotal'], $item['note'] ?: null, $item['menu']['tipe'] === 'umkm' ? 'Siap Saji' : $existingOrder['status']]);
-            $updateStock->execute([$item['qty'], $item['menu']['id'], $item['qty']]);
-        }
-        $newStatus = $hasCafeItem ? $existingOrder['status'] : 'Siap Saji';
-        $pdo->prepare('UPDATE pesanan SET meja_id=?, tipe_pesanan=?, nama_pelanggan=?, status=?, total=?, catatan=? WHERE id=?')->execute([$tipePesanan === 'dine_in' ? $mejaId : null, $tipePesanan, $namaPelanggan ?: null, $newStatus, $total, $catatan ?: null, $editId]);
-        if ($tipePesanan === 'dine_in') $pdo->prepare('UPDATE meja SET status="terisi" WHERE id=?')->execute([$mejaId]);
-        catat_aktivitas($pdo, $editId, (int)$user['id'], 'Ubah pesanan', $existingOrder['status'], $newStatus, $logNote ?: null);
-        $pdo->commit();
-        $editTransaction = false;
-        echo json_encode(['success' => true, 'message' => 'Perubahan pesanan berhasil disimpan.', 'redirect' => url('pelayan/pesanan_aktif.php'), 'order_id' => $editId], JSON_UNESCAPED_UNICODE);
-    } catch (Throwable $exception) {
-        if ($editTransaction && $pdo->inTransaction()) $pdo->rollBack();
-        http_response_code(422);
-        echo json_encode(['success' => false, 'message' => pesan_exception($exception, 'Perubahan pesanan gagal disimpan.')], JSON_UNESCAPED_UNICODE);
-    }
+if (!database_ready($pdo)) {
+    http_response_code(503);
+    echo json_encode(['success' => false, 'message' => 'Database belum tersedia. Periksa koneksi MySQL terlebih dahulu.'], JSON_UNESCAPED_UNICODE);
     exit;
 }
 
-$pdo = db();
-if (!database_ready($pdo)) {
-    $order = demo_add_order(['items' => $items, 'tipe_pesanan' => $tipePesanan, 'meja_id' => $mejaId ?: null, 'catatan' => $catatan, 'nama_pelanggan' => $namaPelanggan]);
-    if (!$order) {
-        http_response_code(422);
-        echo json_encode(['success' => false, 'message' => 'Item tidak valid atau sudah habis.'], JSON_UNESCAPED_UNICODE);
-        exit;
-    }
-    echo json_encode(['success' => true, 'message' => 'Pesanan demo berhasil dibuat.', 'order' => $order, 'redirect' => url('pelayan/pesanan_aktif.php')], JSON_UNESCAPED_UNICODE);
-    exit;
+$logNote = $catatan;
+if ($namaPelanggan !== '') {
+    $logNote = $logNote !== '' ? 'Pelanggan: ' . $namaPelanggan . ' - ' . $logNote : 'Pelanggan: ' . $namaPelanggan;
 }
+
+$settings = cafe_settings($pdo);
+$pajakPersen = (float)($settings['pajak_persen'] ?? 0);
+$servicePersen = (float)($settings['service_persen'] ?? 0);
+$diskonMaks = (float)($settings['diskon_maks_persen'] ?? 100);
+$diskonPersen = min(max(0, $diskonPersen), max(0, $diskonMaks));
 
 $transaction = false;
 try {
     $pdo->beginTransaction();
     $transaction = true;
+
     if ($tipePesanan === 'dine_in') {
         $tableStatement = $pdo->prepare('SELECT id FROM meja WHERE id = ? AND status = "tersedia" FOR UPDATE');
         $tableStatement->execute([$mejaId]);
@@ -145,52 +83,144 @@ try {
         }
     }
 
-    $menuStatement = $pdo->prepare('SELECT id, kode, nama, harga, stok, tipe FROM menu WHERE id = ? AND is_tersedia = 1 FOR UPDATE');
-    $updateStock = $pdo->prepare('UPDATE menu SET stok = stok - ? WHERE id = ? AND stok >= ?');
-    $total = 0;
-    $validItems = [];
-    $hasCafeItem = false;
+    // Gabungkan kuantitas per menu lebih dulu. Tanpa ini, dua baris dengan
+    // menu yang sama masing-masing lolos validasi stok lalu stok bisa minus.
+    $qtyByMenu = [];
     foreach ($items as $raw) {
         $menuId = (int)($raw['menu_id'] ?? 0);
         $qty = max(1, min(99, (int)($raw['qty'] ?? 1)));
+        if ($menuId < 1) {
+            throw new RuntimeException('Item pesanan tidak valid.');
+        }
+        $qtyByMenu[$menuId] = ($qtyByMenu[$menuId] ?? 0) + $qty;
+    }
+    ksort($qtyByMenu);
+
+    $menuStatement = $pdo->prepare('SELECT id, kode, nama, harga, stok, tipe FROM menu WHERE id = ? AND is_tersedia = 1 FOR UPDATE');
+    $menuById = [];
+    $subtotal = 0.0;
+    $hasCafeItem = false;
+    foreach ($qtyByMenu as $menuId => $qty) {
         $menuStatement->execute([$menuId]);
         $menu = $menuStatement->fetch();
         if (!$menu) {
             throw new RuntimeException('Salah satu menu sudah tidak tersedia.');
         }
         if ((int)$menu['stok'] < $qty) {
-            throw new RuntimeException('Stok ' . $menu['nama'] . ' tidak mencukupi.');
+            throw new RuntimeException('Stok ' . $menu['nama'] . ' tidak mencukupi (tersedia ' . (int)$menu['stok'] . ' pcs).');
         }
-        $subtotal = (float)$menu['harga'] * $qty;
-        $total += $subtotal;
+        $menuById[$menuId] = $menu;
+        $subtotal += (float)$menu['harga'] * $qty;
         $hasCafeItem = $hasCafeItem || $menu['tipe'] === 'cafe';
-        $validItems[] = ['menu' => $menu, 'qty' => $qty, 'subtotal' => $subtotal, 'note' => trim((string)($raw['catatan_item'] ?? ''))];
     }
+
+    // Baris detail tetap mengikuti input kasir agar catatan per item tidak
+    // hilang, tetapi stok dipotong sekali berdasarkan total kuantitas.
+    $validItems = [];
+    foreach ($items as $raw) {
+        $menuId = (int)($raw['menu_id'] ?? 0);
+        if (!isset($menuById[$menuId])) {
+            throw new RuntimeException('Salah satu menu sudah tidak tersedia.');
+        }
+        $qty = max(1, min(99, (int)($raw['qty'] ?? 1)));
+        $validItems[] = [
+            'menu' => $menuById[$menuId],
+            'qty' => $qty,
+            'subtotal' => (float)$menuById[$menuId]['harga'] * $qty,
+            'note' => trim((string)($raw['catatan_item'] ?? '')),
+        ];
+    }
+
+    if ($subtotal <= 0) {
+        throw new RuntimeException('Total pesanan tidak valid.');
+    }
+
+    $biaya = hitung_biaya($subtotal, $diskonPersen, $pajakPersen, $servicePersen);
+    $total = (float)$biaya['total'];
+    if ($total <= 0) {
+        throw new RuntimeException('Total pesanan tidak valid.');
+    }
+    if ($metode === 'tunai') {
+        if ($jumlahBayar <= 0) {
+            throw new RuntimeException('Masukkan jumlah uang tunai yang diterima.');
+        }
+        if ($jumlahBayar < $total) {
+            throw new RuntimeException('Uang tunai yang diterima kurang dari total pesanan.');
+        }
+    } else {
+        // QRIS/transfer dibayar tepat sebesar total.
+        $jumlahBayar = $total;
+    }
+    $kembalian = max(0, $jumlahBayar - $total);
+
     $code = next_kode_pesanan($pdo);
-    // Pesanan masuk antrian dapur. Item UMKM siap saji sehingga pesanannya
-    // langsung siap diantar tanpa dimasak.
+    // Item UMKM sudah siap saji. Bila seluruh item UMKM, pesanan langsung
+    // siap diantar tanpa melewati dapur.
     $status = $hasCafeItem ? 'Baru' : 'Siap Saji';
-    $statement = $pdo->prepare('INSERT INTO pesanan (kode_pesanan, meja_id, tipe_pesanan, pelayan_id, nama_pelanggan, status, total, catatan) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
-    $statement->execute([$code, $tipePesanan === 'dine_in' ? $mejaId : null, $tipePesanan, (int)$user['id'], $namaPelanggan ?: null, $status, $total, $catatan ?: null]);
+    $statement = $pdo->prepare('INSERT INTO pesanan (kode_pesanan, meja_id, tipe_pesanan, pelayan_id, nama_pelanggan, status, status_bayar, subtotal, diskon_persen, diskon_nominal, pajak_persen, pajak_nominal, service_persen, service_nominal, total, catatan)
+                                VALUES (?, ?, ?, ?, ?, ?, "lunas", ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+    $statement->execute([
+        $code,
+        $tipePesanan === 'dine_in' ? $mejaId : null,
+        $tipePesanan,
+        (int)$user['id'],
+        $namaPelanggan !== '' ? $namaPelanggan : null,
+        $status,
+        $biaya['subtotal'],
+        $biaya['diskon_persen'],
+        $biaya['diskon_nominal'],
+        $biaya['pajak_persen'],
+        $biaya['pajak_nominal'],
+        $biaya['service_persen'],
+        $biaya['service_nominal'],
+        $total,
+        $catatan !== '' ? $catatan : null,
+    ]);
     $orderId = (int)$pdo->lastInsertId();
+
     $detail = $pdo->prepare('INSERT INTO detail_pesanan (pesanan_id, menu_id, qty, harga_satuan, subtotal, catatan_item, status_item) VALUES (?, ?, ?, ?, ?, ?, ?)');
     foreach ($validItems as $item) {
-        $detail->execute([$orderId, $item['menu']['id'], $item['qty'], $item['menu']['harga'], $item['subtotal'], $item['note'] ?: null, $item['menu']['tipe'] === 'umkm' ? 'Siap Saji' : 'Baru']);
-        $updateStock->execute([$item['qty'], $item['menu']['id'], $item['qty']]);
+        $detail->execute([
+            $orderId,
+            $item['menu']['id'],
+            $item['qty'],
+            $item['menu']['harga'],
+            $item['subtotal'],
+            $item['note'] !== '' ? $item['note'] : null,
+            $item['menu']['tipe'] === 'umkm' ? 'Siap Saji' : 'Baru',
+        ]);
     }
+    $updateStock = $pdo->prepare('UPDATE menu SET stok = stok - ? WHERE id = ? AND stok >= ?');
+    foreach ($qtyByMenu as $menuId => $qty) {
+        $updateStock->execute([$qty, $menuId, $qty]);
+        if ($updateStock->rowCount() < 1) {
+            throw new RuntimeException('Stok ' . $menuById[$menuId]['nama'] . ' berubah saat transaksi. Coba lagi.');
+        }
+    }
+
+    // Catat pembayaran di kasir pada saat pesanan dibuat.
+    $struk = next_nomor_struk($pdo);
+    $shiftId = shift_ensure($pdo, (int)$user['id']);
+    $payment = $pdo->prepare('INSERT INTO pembayaran (pesanan_id, kasir_id, shift_id, nomor_struk, metode, jumlah_bayar, kembalian) VALUES (?, ?, ?, ?, ?, ?, ?)');
+    $payment->execute([$orderId, (int)$user['id'], $shiftId, $struk, $metode, $jumlahBayar, $kembalian]);
+    shift_sync($pdo, $shiftId);
+
     if ($tipePesanan === 'dine_in') {
-        $tableUpdate = $pdo->prepare('UPDATE meja SET status = "terisi" WHERE id = ?');
+        $tableUpdate = $pdo->prepare('UPDATE meja SET status = "terisi", updated_at = NOW() WHERE id = ?');
         $tableUpdate->execute([$mejaId]);
     }
-    catat_aktivitas($pdo, $orderId, (int)$user['id'], 'Buat pesanan', '-', $status, $logNote ?: null);
+
+    catat_aktivitas($pdo, $orderId, (int)$user['id'], 'Pesan & bayar', '-', $status, trim($logNote . ' - ' . strtoupper($metode) . ' ' . money($jumlahBayar)));
     $pdo->commit();
     $transaction = false;
+
     echo json_encode([
         'success' => true,
-        'message' => 'Pesanan berhasil dikirim ke dapur.',
-        'redirect' => url('pelayan/pesanan_aktif.php'),
+        'message' => 'Pesanan dibayar dan dikirim ke dapur.',
+        'redirect' => url('kasir/struk.php?id=' . $orderId),
         'order_id' => $orderId,
         'kode' => $code,
+        'struk' => $struk,
     ], JSON_UNESCAPED_UNICODE);
 } catch (Throwable $exception) {
     if ($transaction && $pdo->inTransaction()) {

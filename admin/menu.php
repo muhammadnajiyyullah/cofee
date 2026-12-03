@@ -15,17 +15,33 @@ function menu_upload_path(?string $fallback = null): ?string
     }
     $file = $_FILES['foto_upload'];
     if (($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK || $file['size'] > 2 * 1024 * 1024) {
+        set_flash('danger', 'Foto gagal diunggah: ukuran maksimal 2 MB.');
         return $fallback;
     }
+    // SVG tidak diizinkan karena dapat memuat JavaScript (stored XSS).
+    // Hanya gambar raster yang lolos, dan tipenya diverifikasi dari isi file.
+    $allowed = ['jpg' => 'image/jpeg', 'jpeg' => 'image/jpeg', 'png' => 'image/png', 'webp' => 'image/webp'];
     $extension = strtolower(pathinfo((string)$file['name'], PATHINFO_EXTENSION));
-    $allowed = ['jpg', 'jpeg', 'png', 'webp', 'svg'];
-    if (!in_array($extension, $allowed, true)) {
+    if (!isset($allowed[$extension])) {
+        set_flash('danger', 'Foto gagal diunggah: gunakan JPG, PNG, atau WEBP.');
+        return $fallback;
+    }
+    $tmp = (string)$file['tmp_name'];
+    $mime = '';
+    if (class_exists('finfo')) {
+        $finfo = new finfo(FILEINFO_MIME_TYPE);
+        $mime = (string)$finfo->file($tmp);
+    } elseif (function_exists('mime_content_type')) {
+        $mime = (string)mime_content_type($tmp);
+    }
+    if ($mime !== $allowed[$extension] || @getimagesize($tmp) === false) {
+        set_flash('danger', 'Foto gagal diunggah: isi file bukan gambar yang valid.');
         return $fallback;
     }
     $folder = __DIR__ . '/../assets/img/menu';
     if (!is_dir($folder)) mkdir($folder, 0775, true);
     $filename = 'menu-' . bin2hex(random_bytes(5)) . '.' . $extension;
-    if (move_uploaded_file((string)$file['tmp_name'], $folder . '/' . $filename)) {
+    if (move_uploaded_file($tmp, $folder . '/' . $filename)) {
         return 'assets/img/menu/' . $filename;
     }
     return $fallback;
@@ -37,17 +53,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $id = (int)($_POST['menu_id'] ?? 0);
     if ($action === 'delete') {
         if (database_ready($pdo)) {
+            $menuRow = db_one('SELECT nama FROM menu WHERE id=?', [$id]);
             $used = db_one('SELECT COUNT(*) AS total FROM detail_pesanan WHERE menu_id=?', [$id]);
             if ((int)($used['total'] ?? 0) > 0) {
                 set_flash('danger', 'Menu sudah pernah masuk transaksi dan tidak dapat dihapus. Nonaktifkan sebagai gantinya.');
             } elseif (db_exec('DELETE FROM menu WHERE id=?', [$id])) {
+                log_aktivitas($pdo, (int)$user['id'], 'menu', 'Hapus menu', 'menu#' . $id, (string)($menuRow['nama'] ?? ''));
                 set_flash('success', 'Menu berhasil dihapus dari katalog.');
             } else {
                 set_flash('danger', 'Menu gagal dihapus.');
             }
         } else {
-            $deleted = demo_delete_menu($id);
-            set_flash($deleted ? 'success' : 'danger', $deleted ? 'Menu demo berhasil dihapus.' : 'Menu tidak dapat dihapus karena sudah ada transaksi.');
+            set_flash('danger', 'Database belum tersedia. Menu tidak dapat dihapus.');
         }
         redirect('admin/menu.php');
     }
@@ -60,7 +77,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         'tipe' => ($_POST['tipe'] ?? 'cafe') === 'umkm' ? 'umkm' : 'cafe',
         'mitra_id' => (int)($_POST['mitra_id'] ?? 0) ?: null,
         'deskripsi' => trim((string)($_POST['deskripsi'] ?? '')),
-        'foto' => menu_upload_path(),
+        'foto' => menu_upload_path('assets/img/menu/default.svg'),
         'is_tersedia' => isset($_POST['is_tersedia']) ? 1 : 0,
     ];
     if ($payload['nama'] === '' || $payload['harga'] < 0) {
@@ -75,18 +92,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if ($id > 0) {
             $sql = 'UPDATE menu SET kode=?, nama=?, kategori_id=?, harga=?, stok=?, foto=?, tipe=?, mitra_id=?, deskripsi=?, is_tersedia=? WHERE id=?';
             $ok = db_exec($sql, [$payload['kode'] ?: null, $payload['nama'], $payload['kategori_id'], $payload['harga'], $payload['stok'], $payload['foto'], $payload['tipe'], $payload['mitra_id'], $payload['deskripsi'] ?: null, $payload['is_tersedia'], $id]);
+            $logId = $id;
+            $logAksi = 'Ubah menu';
         } else {
             $sql = 'INSERT INTO menu (kode, nama, kategori_id, harga, stok, foto, tipe, mitra_id, deskripsi, is_tersedia) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)';
             $ok = db_exec($sql, [$payload['kode'] ?: null, $payload['nama'], $payload['kategori_id'], $payload['harga'], $payload['stok'], $payload['foto'], $payload['tipe'], $payload['mitra_id'], $payload['deskripsi'] ?: null, $payload['is_tersedia']]);
+            $logId = $ok ? (int)$pdo->lastInsertId() : 0;
+            $logAksi = 'Tambah menu';
+        }
+        if ($ok) {
+            log_aktivitas($pdo, (int)$user['id'], 'menu', $logAksi, 'menu#' . $logId, $payload['nama'] . ' · ' . money($payload['harga']));
         }
     } else {
-        $ok = $id > 0 ? demo_update_menu($id, $payload) : (bool)demo_add_menu($payload);
+        $ok = false;
     }
     set_flash($ok ? 'success' : 'danger', $ok ? ($id > 0 ? 'Perubahan menu berhasil disimpan.' : 'Menu baru berhasil ditambahkan.') : 'Perubahan menu gagal disimpan.');
     redirect('admin/menu.php');
 }
 
-$menus = database_ready($pdo) ? db_all('SELECT m.*, k.nama AS kategori, p.nama_usaha AS mitra FROM menu m LEFT JOIN kategori k ON k.id=m.kategori_id LEFT JOIN mitra_umkm p ON p.id=m.mitra_id ORDER BY m.tipe, m.nama') : demo_menus();
+$menus = database_ready($pdo) ? db_all('SELECT m.*, k.nama AS kategori, p.nama_usaha AS mitra FROM menu m LEFT JOIN kategori k ON k.id=m.kategori_id LEFT JOIN mitra_umkm p ON p.id=m.mitra_id ORDER BY m.tipe, m.nama') : [];
 $categories = data_categories($pdo);
 $partners = data_partners($pdo);
 $topbarStats = data_dashboard($pdo, 'admin', (int)$user['id']);

@@ -1,10 +1,133 @@
 <?php
 declare(strict_types=1);
 
-date_default_timezone_set('Asia/Jakarta');
 require_once __DIR__ . '/koneksi.php';
+require_once __DIR__ . '/schema.php';
+
+/**
+ * Pengaturan cafe dibaca lebih awal agar identitas aplikasi (sidebar, judul,
+ * login, manifest) dan zona waktu mengikuti nilai yang disimpan Owner.
+ * Cache per request dipakai supaya tidak berulang query ke tabel pengaturan.
+ */
+$GLOBALS['app_pengaturan_refresh'] = false;
+
+function app_pengaturan(?PDO $pdo = null): array
+{
+    static $cache = null;
+    if (!empty($GLOBALS['app_pengaturan_refresh'])) {
+        $cache = null;
+        $GLOBALS['app_pengaturan_refresh'] = false;
+    }
+    if (is_array($cache)) {
+        return $cache;
+    }
+    $defaults = [
+        'nama_cafe' => 'KOPI NUSA',
+        'alamat' => 'Jl. Rasa Nusantara No. 08',
+        'telepon' => '',
+        'footer_struk' => 'Terima kasih sudah singgah. Setiap tegukan punya cerita.',
+        'pajak_persen' => '0',
+        'service_persen' => '0',
+        'diskon_maks_persen' => '100',
+        'stok_minimum' => '8',
+        'qris_image' => '',
+        'logo_cafe' => '',
+        'zona_waktu' => 'Asia/Jakarta',
+    ];
+    if (!$pdo instanceof PDO) {
+        return $cache = $defaults;
+    }
+    try {
+        ensure_schema($pdo);
+        foreach ($pdo->query('SELECT kunci, nilai FROM pengaturan') as $row) {
+            $defaults[(string)$row['kunci']] = (string)($row['nilai'] ?? '');
+        }
+    } catch (Throwable $exception) {
+        error_log('[KOPI NUSA] Pembacaan pengaturan awal gagal: ' . $exception->getMessage());
+    }
+    return $cache = $defaults;
+}
+
+function app_pengaturan_refresh(): void
+{
+    // Menandai cache agar dibaca ulang setelah Owner menyimpan pengaturan.
+    $GLOBALS['app_pengaturan_refresh'] = true;
+}
+
+function cafe_nama(): string
+{
+    $nama = trim((string)(app_pengaturan(db())['nama_cafe'] ?? ''));
+    return $nama !== '' ? $nama : 'KOPI NUSA';
+}
+
+/** Nama cafe dengan kata pertama terpisah untuk kebutuhan styling brand. */
+function cafe_brand_html(): string
+{
+    $nama = cafe_nama();
+    $parts = preg_split('/\s+/u', $nama) ?: [];
+    if (count($parts) < 2) {
+        return e($nama);
+    }
+    $first = (string)array_shift($parts);
+    return e($first) . '<span>' . e(implode(' ', $parts)) . '</span>';
+}
+
+/** Path logo/foto profil cafe yang diunggah Owner. */
+function cafe_logo(): string
+{
+    return trim((string)(app_pengaturan(db())['logo_cafe'] ?? ''));
+}
+
+/** Tag <img> logo cafe; mengembalikan string kosong bila belum diunggah. */
+function cafe_logo_html(string $class = 'brand-logo'): string
+{
+    $logo = cafe_logo();
+    if ($logo === '') {
+        return '';
+    }
+    return '<img class="' . e($class) . '" src="' . e(image_url($logo)) . '" alt="' . e(cafe_nama()) . '">';
+}
+
+$appZona = (string)(app_pengaturan(db())['zona_waktu'] ?? 'Asia/Jakarta');
+date_default_timezone_set(in_array($appZona, DateTimeZone::listIdentifiers(), true) ? $appZona : 'Asia/Jakarta');
+
+// Header keamanan dasar untuk seluruh halaman dan endpoint aplikasi.
+if (!headers_sent()) {
+    header('X-Content-Type-Options: nosniff');
+    header('X-Frame-Options: DENY');
+    header('Referrer-Policy: strict-origin-when-cross-origin');
+    header('Permissions-Policy: geolocation=(), microphone=(), camera=()');
+    header('Cross-Origin-Opener-Policy: same-origin');
+    // Aplikasi hanya memakai aset lokal. 'unsafe-inline' dipertahankan karena
+    // halaman operasional memakai atribut style dan skrip inline.
+    header("Content-Security-Policy: default-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; img-src 'self' data: blob: http: https:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self'; object-src 'none'");
+    $httpsRequest = (!empty($_SERVER['HTTPS']) && strtolower((string)$_SERVER['HTTPS']) !== 'off')
+        || (int)($_SERVER['SERVER_PORT'] ?? 0) === 443;
+    if ($httpsRequest) {
+        header('Strict-Transport-Security: max-age=31536000; includeSubDomains');
+    }
+}
+
+/**
+ * Umur maksimal sesi tanpa aktivitas. Setelah itu pengguna harus login
+ * ulang. "Ingat perangkat ini" tetap dapat memulihkan sesi lewat cookie
+ * perangkat yang terpisah.
+ */
+const SESSION_IDLE_SECONDS = 43200; // 12 jam.
 
 if (session_status() !== PHP_SESSION_ACTIVE) {
+    $sessionHttps = (!empty($_SERVER['HTTPS']) && strtolower((string)$_SERVER['HTTPS']) !== 'off')
+        || (int)($_SERVER['SERVER_PORT'] ?? 0) === 443;
+    ini_set('session.use_strict_mode', '1');
+    ini_set('session.use_only_cookies', '1');
+    session_set_cookie_params([
+        'lifetime' => 0,
+        'path' => app_base_url(),
+        'domain' => '',
+        'secure' => $sessionHttps,
+        'httponly' => true,
+        'samesite' => 'Lax',
+    ]);
     session_start();
 }
 
@@ -42,7 +165,7 @@ function app_base_url(): string
     }
 
     //Cadangan: folder skrip tidak dapat dipetakan ke folder aplikasi.
-    $parts = array_values(array_filter(explode('/', $urlDir)));
+    $parts = array_values(array_filter(explode('/', $urlDir), static fn(string $part): bool => $part !== '' && $part !== '.'));
     $subfolders = ['admin', 'pelayan', 'kasir', 'dapur', 'umkm', 'api', 'assets', 'layout', 'config', 'database'];
     while (count($parts) > 1 && in_array(end($parts), $subfolders, true)) {
         array_pop($parts);
@@ -78,6 +201,19 @@ function money(float|int|string|null $amount): string
 {
     $amount = (float)($amount ?? 0);
     return 'Rp' . number_format($amount, 0, ',', '.');
+}
+
+/**
+ * Lindungi sel CSV dari formula injection saat dibuka di Excel/Sheets.
+ * Nilai yang diawali =, +, -, @, tab, atau CR diberi awalan apostrof.
+ */
+function csv_safe(mixed $value): string
+{
+    $text = (string)($value ?? '');
+    if ($text !== '' && in_array($text[0], ['=', '+', '-', '@', "\t", "\r"], true)) {
+        return "'" . $text;
+    }
+    return $text;
 }
 
 function compact_money(float|int|string|null $amount): string
@@ -136,6 +272,9 @@ function status_class(string $status): string
         'siap saji' => 'ready',
         'menunggu bayar' => 'waiting',
         'lunas' => 'paid',
+        'refund' => 'waiting',
+        'diantar' => 'delivered',
+        'selesai' => 'completed',
         'dibatalkan' => 'cancelled',
     ];
     return $map[strtolower(trim($status))] ?? 'neutral';
@@ -152,6 +291,9 @@ function status_label(string $status): string
         'menunggu_bayar' => 'Menunggu Bayar',
         'menunggu bayar' => 'Menunggu Bayar',
         'lunas' => 'Lunas',
+        'refund' => 'Refund',
+        'diantar' => 'Diantar',
+        'selesai' => 'Selesai',
         'dibatalkan' => 'Dibatalkan',
     ];
     $key = strtolower(trim($status));
@@ -161,9 +303,10 @@ function status_label(string $status): string
 function role_label(string $role): string
 {
     return [
+        'owner' => 'Owner',
         'admin' => 'Administrator',
         'kasir' => 'Kasir',
-        'pelayan' => 'Pelayan',
+        'pelayan' => 'Pelayan / Antar',
         'dapur' => 'Dapur',
         'umkm' => 'Mitra UMKM',
     ][$role] ?? ucfirst($role);
@@ -223,25 +366,43 @@ function avatar_color(string $seed): string
     return $colors[abs(crc32($seed)) % count($colors)];
 }
 
+/**
+ * Avatar pengguna: memakai foto profil bila ada, jika tidak inisial nama.
+ * Dipakai bersama di sidebar, topbar, profil, dan Kelola Akses agar perubahan
+ * foto/nama langsung terlihat di seluruh aplikasi.
+ */
+function avatar_html(array $user, string $extraClass = ''): string
+{
+    $name = (string)($user['name'] ?? $user['nama'] ?? 'KOPI NUSA');
+    $photo = trim((string)($user['foto'] ?? ''));
+    $class = 'avatar avatar-' . avatar_color($name) . ($extraClass !== '' ? ' ' . $extraClass : '');
+    if ($photo !== '') {
+        return '<span class="' . e($class) . '"><img src="' . e(image_url($photo)) . '" alt="Foto ' . e($name) . '"></span>';
+    }
+    return '<span class="' . e($class) . '">' . e(initials($name)) . '</span>';
+}
+
 function current_user(): ?array
 {
     return isset($_SESSION['user']) && is_array($_SESSION['user']) ? $_SESSION['user'] : null;
 }
 
-function is_demo(): bool
+function is_owner(): bool
 {
-    $user = current_user();
-    return (bool)($user['demo'] ?? false);
+    return (string)(current_user()['role'] ?? '') === 'owner';
 }
 
 /**
  * Putuskan session pengguna dan arahkan ke halaman login.
  *
- * Dipakai ketika akun dinonaktifkan atau dihapus admin, sehingga akses
- * tidak bisa dilanjutkan dengan session lama.
+ * Token "ingat perangkat ini" juga dicabut agar perangkat yang dihapus
+ * aksesnya tidak dapat masuk kembali secara otomatis.
  */
 function logout_paksa(): never
 {
+    if (function_exists('auth_revoke_remember')) {
+        auth_revoke_remember(db());
+    }
     $_SESSION = [];
     if (ini_get('session.use_cookies')) {
         $params = session_get_cookie_params();
@@ -254,9 +415,9 @@ function logout_paksa(): never
 /**
  * Sinkronkan profil di session dengan data terbaru pada tabel users.
  *
- * Nama, username, dan role bisa diubah admin kapan saja. Tanpa
- * penyegaran ini, dashboard tiap role masih menampilkan nama lama sampai
- * pengguna logout lalu login ulang. Sekalian memutus session bila akun
+ * Nama, email, dan role bisa diubah Owner kapan saja. Tanpa penyegaran
+ * ini, dashboard tiap role masih menampilkan nama lama sampai pengguna
+ * logout lalu login ulang. Sekalian memutus session bila akun
  * dinonaktifkan atau dihapus.
  *
  * Hanya satu query pencarian primary key per request.
@@ -274,27 +435,26 @@ function sync_user_session(?PDO $pdo): void
         return;
     }
 
+    // Batasi sesi yang dibiarkan terbuka tanpa aktivitas.
+    $now = time();
+    $lastActivity = (int)($_SESSION['last_activity'] ?? 0);
+    if ($lastActivity > 0 && $now - $lastActivity > SESSION_IDLE_SECONDS) {
+        logout_paksa();
+    }
+    $_SESSION['last_activity'] = $now;
+
     if (!$pdo) {
-        // Mode demo tanpa database: sinkronkan dari state demo.
-        if (!function_exists('demo_users')) {
-            return;
-        }
-        foreach (demo_users() as $demoUser) {
-            if ((int)($demoUser['id'] ?? 0) === (int)$session['id']) {
-                if ((int)($demoUser['is_active'] ?? 1) !== 1) {
-                    logout_paksa();
-                }
-                $_SESSION['user']['name'] = (string)($demoUser['nama'] ?? $session['name']);
-                $_SESSION['user']['username'] = (string)($demoUser['username'] ?? $session['username']);
-                $_SESSION['user']['role'] = (string)($demoUser['role'] ?? $session['role']);
-                return;
-            }
-        }
+        return;
+    }
+
+    // Kolom profil ditambahkan lewat migrasi ringan. Cek dulu agar instalasi
+    // lama tidak mengalami error saat sesi disegarkan sebelum migrasi jalan.
+    if (!function_exists('database_ready') || !database_ready($pdo)) {
         return;
     }
 
     try {
-        $statement = $pdo->prepare('SELECT id, nama, username, role, is_active FROM users WHERE id = ? LIMIT 1');
+        $statement = $pdo->prepare('SELECT id, nama, email, role, is_active, foto, telepon, bio FROM users WHERE id = ? LIMIT 1');
         $statement->execute([(int)$session['id']]);
         $row = $statement->fetch();
     } catch (Throwable $exception) {
@@ -310,69 +470,11 @@ function sync_user_session(?PDO $pdo): void
     }
 
     $_SESSION['user']['name'] = (string)$row['nama'];
-    $_SESSION['user']['username'] = (string)$row['username'];
+    $_SESSION['user']['email'] = (string)$row['email'];
     $_SESSION['user']['role'] = (string)$row['role'];
-}
-
-/**
- * Profil demo statis per role.
- *
- * Nilai id di sini HANYA dipakai ketika database sama sekali tidak
- * tersedia, sehingga tidak ada foreign key yang perlu dipenuhi.
- * Jangan memakai id ini sebagai user_id di database nyata.
- */
-function demo_profiles(): array
-{
-    return [
-        'admin' => ['id' => 1, 'nama' => 'Ayu Maharani', 'username' => 'admin'],
-        'kasir' => ['id' => 2, 'nama' => 'Bima Saputra', 'username' => 'kasir'],
-        'pelayan' => ['id' => 3, 'nama' => 'Raka Pratama', 'username' => 'pelayan'],
-        'dapur' => ['id' => 4, 'nama' => 'Dimas Kitchen', 'username' => 'dapur'],
-        'umkm' => ['id' => 5, 'nama' => 'Rasa Rumahan', 'username' => 'umkm'],
-    ];
-}
-
-/**
- * Resolusi identitas untuk login mode demo.
- *
- * Id user demo tidak boleh dikodekan keras karena tabel pesanan,
- * pembayaran, dan log_pesanan memakai foreign key ke users(id).
- * Kalau id tersebut tidak ada di database, setiap penyisipan log gagal
- * dengan errno 1452 dan seluruh perubahan status dibatalkan transaksi.
- *
- * Karena itu, bila database tersedia, akun nyata untuk role tersebut
- * yang dipakai sehingga user_id selalu valid. Profil statis hanya
- * dipakai untuk mode demo tanpa database.
- */
-function demo_identity(?PDO $pdo, string $role): array
-{
-    $profiles = demo_profiles();
-    $profile = $profiles[$role] ?? $profiles['admin'];
-
-    if ($pdo) {
-        try {
-            $statement = $pdo->prepare('SELECT id, nama, username, role FROM users WHERE role = ? AND is_active = 1 ORDER BY id LIMIT 1');
-            $statement->execute([$role]);
-            $row = $statement->fetch();
-            if ($row) {
-                return [
-                    'id' => (int)$row['id'],
-                    'nama' => (string)$row['nama'],
-                    'username' => (string)$row['username'],
-                    'role' => (string)$row['role'],
-                ];
-            }
-        } catch (Throwable $exception) {
-            error_log('[KOPI NUSA] Resolusi user demo gagal: ' . $exception->getMessage());
-        }
-    }
-
-    return [
-        'id' => (int)$profile['id'],
-        'nama' => (string)$profile['nama'],
-        'username' => (string)$profile['username'],
-        'role' => $role,
-    ];
+    $_SESSION['user']['foto'] = (string)($row['foto'] ?? '');
+    $_SESSION['user']['telepon'] = (string)($row['telepon'] ?? '');
+    $_SESSION['user']['bio'] = (string)($row['bio'] ?? '');
 }
 
 /**
@@ -437,6 +539,72 @@ function set_flash(string $type, string $message): void
 {
     $_SESSION['flash'][] = ['type' => $type, 'message' => $message];
 }
+
+/**
+ * Catat perubahan data non-pesanan (menu, mitra, akun, meja, pengaturan).
+ * Kegagalan audit tidak boleh membatalkan aksi utama pengguna.
+ */
+function log_aktivitas(
+    ?PDO $pdo,
+    ?int $userId,
+    string $modul,
+    string $aksi,
+    ?string $referensi = null,
+    ?string $keterangan = null
+): bool {
+    if (!$pdo) {
+        return false;
+    }
+    try {
+        $statement = $pdo->prepare('INSERT INTO log_aktivitas (user_id, modul, aksi, referensi, keterangan) VALUES (?, ?, ?, ?, ?)');
+        return $statement->execute([
+            safe_user_id($pdo, $userId),
+            substr($modul, 0, 30),
+            substr($aksi, 0, 60),
+            $referensi !== null ? substr($referensi, 0, 80) : null,
+            $keterangan !== null ? substr($keterangan, 0, 255) : null,
+        ]);
+    } catch (Throwable $exception) {
+        error_log('[KOPI NUSA] Gagal menulis log_aktivitas: ' . $exception->getMessage());
+        return false;
+    }
+}
+
+/**
+ * Hitung komponen tagihan dari subtotal. Pajak dihitung setelah service,
+ * sesuai kebiasaan struk restoran di Indonesia.
+ *
+ * @return array{subtotal:float,diskon_persen:float,diskon_nominal:float,service_persen:float,service_nominal:float,pajak_persen:float,pajak_nominal:float,total:float}
+ */
+function hitung_biaya(
+    float $subtotal,
+    float $diskonPersen = 0,
+    float $pajakPersen = 0,
+    float $servicePersen = 0
+): array {
+    $subtotal = (float)max(0, round($subtotal, 2));
+    $diskonPersen = min(100, max(0, $diskonPersen));
+    $pajakPersen = min(100, max(0, $pajakPersen));
+    $servicePersen = min(100, max(0, $servicePersen));
+
+    $diskonNominal = round($subtotal * $diskonPersen / 100, 2);
+    $dasar = (float)max(0, $subtotal - $diskonNominal);
+    $serviceNominal = round($dasar * $servicePersen / 100, 2);
+    $pajakNominal = round(($dasar + $serviceNominal) * $pajakPersen / 100, 2);
+    $total = (float)max(0, round($dasar + $serviceNominal + $pajakNominal, 2));
+
+    return [
+        'subtotal' => $subtotal,
+        'diskon_persen' => $diskonPersen,
+        'diskon_nominal' => $diskonNominal,
+        'service_persen' => $servicePersen,
+        'service_nominal' => $serviceNominal,
+        'pajak_persen' => $pajakPersen,
+        'pajak_nominal' => $pajakNominal,
+        'total' => $total,
+    ];
+}
+
 
 function pull_flash(): array
 {
@@ -586,24 +754,40 @@ function icon(string $name, string $class = ''): string
 
 function nav_items(string $role): array
 {
-    return [
+    $items = [
+        'owner' => [
+            ['key' => 'dashboard', 'label' => 'Ringkasan Owner', 'icon' => 'grid', 'href' => 'dashboard.php'],
+            ['key' => 'bills', 'label' => 'Pesan & Bayar', 'icon' => 'wallet', 'href' => 'kasir/pesanan_baru.php'],
+            ['key' => 'transactions', 'label' => 'Transaksi', 'icon' => 'receipt', 'href' => 'kasir/transaksi.php'],
+            ['key' => 'queue', 'label' => 'Antrian Dapur', 'icon' => 'chef', 'href' => 'dapur/antrian.php'],
+            ['key' => 'tables', 'label' => 'Meja & Antar', 'icon' => 'table', 'href' => 'pelayan/meja.php'],
+            ['key' => 'catalog', 'label' => 'Meja & Kategori', 'icon' => 'table', 'href' => 'admin/meja.php'],
+            ['key' => 'menu', 'label' => 'Kelola Menu', 'icon' => 'coffee', 'href' => 'admin/menu.php'],
+            ['key' => 'users', 'label' => 'Kelola Akses', 'icon' => 'users', 'href' => 'owner/user.php'],
+            ['key' => 'umkm', 'label' => 'Mitra UMKM', 'icon' => 'package', 'href' => 'admin/umkm.php'],
+            ['key' => 'reports', 'label' => 'Laporan Penjualan', 'icon' => 'trend', 'href' => 'admin/laporan.php'],
+            ['key' => 'logs', 'label' => 'Log Aktivitas', 'icon' => 'clipboard', 'href' => 'admin/log.php'],
+            ['key' => 'settings', 'label' => 'Pengaturan Cafe', 'icon' => 'settings', 'href' => 'owner/pengaturan.php'],
+        ],
         'admin' => [
             ['key' => 'dashboard', 'label' => 'Ringkasan', 'icon' => 'grid', 'href' => 'dashboard.php'],
+            ['key' => 'catalog', 'label' => 'Meja & Kategori', 'icon' => 'table', 'href' => 'admin/meja.php'],
             ['key' => 'menu', 'label' => 'Kelola Menu', 'icon' => 'coffee', 'href' => 'admin/menu.php'],
-            ['key' => 'users', 'label' => 'Kelola User', 'icon' => 'users', 'href' => 'admin/user.php'],
             ['key' => 'umkm', 'label' => 'Mitra UMKM', 'icon' => 'package', 'href' => 'admin/umkm.php'],
             ['key' => 'reports', 'label' => 'Laporan Penjualan', 'icon' => 'trend', 'href' => 'admin/laporan.php'],
             ['key' => 'logs', 'label' => 'Log Aktivitas', 'icon' => 'clipboard', 'href' => 'admin/log.php'],
         ],
         'kasir' => [
             ['key' => 'dashboard', 'label' => 'Ringkasan', 'icon' => 'grid', 'href' => 'dashboard.php'],
-            ['key' => 'bills', 'label' => 'Daftar Tagihan', 'icon' => 'receipt', 'href' => 'kasir/daftar_tagihan.php'],
-            ['key' => 'transactions', 'label' => 'Riwayat Transaksi', 'icon' => 'wallet', 'href' => 'kasir/transaksi.php'],
+            ['key' => 'bills', 'label' => 'Pesan & Bayar', 'icon' => 'wallet', 'href' => 'kasir/pesanan_baru.php'],
+            ['key' => 'orders', 'label' => 'Pesanan Hari Ini', 'icon' => 'receipt', 'href' => 'kasir/daftar_tagihan.php'],
+            ['key' => 'transactions', 'label' => 'Riwayat Transaksi', 'icon' => 'search', 'href' => 'kasir/transaksi.php'],
+            ['key' => 'shift', 'label' => 'Shift Kasir', 'icon' => 'clock', 'href' => 'kasir/shift.php'],
         ],
         'pelayan' => [
             ['key' => 'dashboard', 'label' => 'Ringkasan', 'icon' => 'grid', 'href' => 'dashboard.php'],
-            ['key' => 'new-order', 'label' => 'Pesanan Baru', 'icon' => 'plus', 'href' => 'pelayan/pesanan_baru.php'],
-            ['key' => 'orders', 'label' => 'Pesanan Aktif', 'icon' => 'receipt', 'href' => 'pelayan/pesanan_aktif.php'],
+            ['key' => 'deliveries', 'label' => 'Antar Pesanan', 'icon' => 'receipt', 'href' => 'pelayan/antar.php'],
+            ['key' => 'tables', 'label' => 'Status Meja', 'icon' => 'table', 'href' => 'pelayan/meja.php'],
         ],
         'dapur' => [
             ['key' => 'dashboard', 'label' => 'Ringkasan', 'icon' => 'grid', 'href' => 'dashboard.php'],
@@ -614,6 +798,10 @@ function nav_items(string $role): array
             ['key' => 'products', 'label' => 'Produk Saya', 'icon' => 'package', 'href' => 'umkm/produk.php'],
         ],
     ][$role] ?? [];
+
+    // Profil tersedia untuk semua peran, termasuk Owner.
+    $items[] = ['key' => 'profil', 'label' => 'Profil Saya', 'icon' => 'user', 'href' => 'profil.php'];
+    return $items;
 }
 
 function json_attr(mixed $value): string

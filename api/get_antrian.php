@@ -6,12 +6,13 @@ require_once __DIR__ . '/../config/data.php';
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store, no-cache, must-revalidate');
 wajib_login();
-if ((current_user()['role'] ?? '') !== 'dapur') {
+$role = (string)(current_user()['role'] ?? '');
+if (!in_array($role, ['dapur', 'owner'], true)) {
     http_response_code(403);
     echo json_encode(['success' => false, 'message' => 'Akses khusus dapur.'], JSON_UNESCAPED_UNICODE);
     exit;
 }
-$orders = data_orders(db(), ['statuses' => ['Baru', 'Diterima', 'Diproses'], 'limit' => 100]);
+$orders = data_orders(db(), ['statuses' => ['Baru', 'Diproses'], 'limit' => 100]);
 $orders = array_values(array_filter($orders, static function (array $order): bool {
     foreach ($order['items'] ?? [] as $item) {
         if (($item['tipe'] ?? 'cafe') === 'cafe') {
@@ -31,6 +32,7 @@ foreach ($orders as $order) {
         'meja' => $order['meja'] ?? null,
         'nama_pelanggan' => order_pelanggan($order, 'Pelanggan'),
         'status' => (string)$order['status'],
+        'status_bayar' => (string)($order['status_bayar'] ?? 'lunas'),
         'total' => (int)$order['total'],
         'created_at' => $order['created_at'] ?? null,
         'age_minutes' => (int)floor($age / 60),

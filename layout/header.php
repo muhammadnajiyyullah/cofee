@@ -12,7 +12,13 @@ $flashes = pull_flash();
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#202a25">
-  <title><?= e($pageTitle) ?> · KOPI NUSA</title>
+  <meta name="color-scheme" content="light">
+  <title><?= e($pageTitle) ?> · <?= e(cafe_nama()) ?></title>
+  <link rel="icon" href="<?= e(url('assets/img/favicon.svg')) ?>" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="<?= e(url('assets/img/apple-touch-icon.png')) ?>">
+  <link rel="manifest" href="<?= e(url('manifest.php')) ?>">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="<?= e(cafe_nama()) ?>">
   <link rel="stylesheet" href="<?= e(url('assets/css/style.css')) ?>">
 </head>
 <body data-base="<?= e(app_base_url()) ?>" data-csrf="<?= e(csrf_token()) ?>">
@@ -33,7 +39,7 @@ $flashes = pull_flash();
           <div class="notification-item"><span class="notification-symbol sage"><?= icon('package') ?></span><span><strong><?= (int)($topbarStats['ready_orders'] ?? 0) ?> pesanan siap saji</strong><small>Segera antar ke meja</small></span></div>
           <a class="popover-link" href="<?= e(url('dashboard.php')) ?>">Lihat ringkasan <?= icon('arrow-right') ?></a>
         </div>
-        <div class="topbar-user"><span class="avatar avatar-<?= e(avatar_color((string)($user['name'] ?? 'KOPI NUSA'))) ?>"><?= e(initials((string)($user['name'] ?? 'KOPI NUSA'))) ?></span><span class="topbar-user-copy d-none d-sm-flex"><strong><?= e($user['name'] ?? 'Pengguna') ?></strong><small><?= e(role_label((string)($user['role'] ?? ''))) ?></small></span><?= icon('arrow-down', 'topbar-chevron') ?></div>
+        <a class="topbar-user" href="<?= e(url('profil.php')) ?>" title="Lihat profil saya"><?= avatar_html($user) ?><span class="topbar-user-copy d-none d-sm-flex"><strong><?= e($user['name'] ?? 'Pengguna') ?></strong><small><?= e(role_label((string)($user['role'] ?? ''))) ?></small></span><?= icon('arrow-right', 'topbar-chevron') ?></a>
       </div>
     </header>
     <main class="content">

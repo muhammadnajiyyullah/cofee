@@ -5,9 +5,9 @@ $roleName = role_label((string)($user['role'] ?? ''));
 <aside class="sidebar" id="appSidebar">
   <div class="sidebar-topline"></div>
   <div class="brand-lockup">
-    <a class="brand" href="<?= e(url('dashboard.php')) ?>" aria-label="KOPI NUSA dashboard">
-      <span class="brand-mark"><span class="brand-mark-dot"></span><?= icon('coffee') ?></span>
-      <span class="brand-copy"><strong>KOPI<span>NUSA</span></strong><small>CAFE · COFFEE · COMMUNITY</small></span>
+    <a class="brand" href="<?= e(url('dashboard.php')) ?>" aria-label="<?= e(cafe_nama()) ?> dashboard">
+      <span class="brand-mark <?= cafe_logo() !== '' ? 'has-logo' : '' ?>"><span class="brand-mark-dot"></span><?= cafe_logo_html('brand-logo') ?: icon('coffee') ?></span>
+      <span class="brand-copy"><strong><?= cafe_brand_html() ?></strong><small>CAFE · COFFEE · COMMUNITY</small></span>
     </a>
     <button class="sidebar-close d-lg-none" type="button" data-sidebar-close aria-label="Tutup navigasi"><?= icon('x') ?></button>
   </div>
@@ -46,9 +46,12 @@ $roleName = role_label((string)($user['role'] ?? ''));
       </div>
     </div>
     <div class="sidebar-user">
-      <span class="avatar avatar-<?= e(avatar_color((string)($user['name'] ?? 'KOPI NUSA'))) ?>"><?= e(initials((string)($user['name'] ?? 'KOPI NUSA'))) ?></span>
-      <span class="sidebar-user-copy"><strong><?= e($user['name'] ?? 'Tamu') ?></strong><small><?= e($roleName) ?></small></span>
-      <a class="sidebar-logout" href="<?= e(url('index.php?logout=1')) ?>" title="Keluar"><?= icon('logout') ?></a>
+      <a class="sidebar-user-link" href="<?= e(url('profil.php')) ?>" title="Lihat profil saya"><?= avatar_html($user) ?><span class="sidebar-user-copy"><strong><?= e($user['name'] ?? 'Tamu') ?></strong><small><?= e($roleName) ?></small></span></a>
+      <form class="sidebar-logout-form" method="post" action="<?= e(url('index.php')) ?>">
+        <?= csrf_input() ?>
+        <input type="hidden" name="action" value="logout">
+        <button class="sidebar-logout" type="submit" title="Keluar" aria-label="Keluar"><?= icon('logout') ?></button>
+      </form>
     </div>
   </div>
 </aside>

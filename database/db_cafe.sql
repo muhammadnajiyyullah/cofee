@@ -1,10 +1,15 @@
 -- KOPI NUSA / Sistem Informasi Pemesanan Cafe
--- Import file ini melalui phpMyAdmin sebelum membuka aplikasi dengan database.
+-- Alur: pesan & bayar di kasir -> dapur memasak -> pelayan mengantar -> selesai.
+-- Login memakai Gmail + OTP. Tidak ada akun demo.
 --
--- Catatan untuk database yang sudah pernah di-import: kolom nama_pelanggan
--- ditambahkan otomatis oleh aplikasi (config/schema.php) saat pertama kali
--- halaman dibuka. Bila ingin menambahkannya manual, jalankan:
---   ALTER TABLE pesanan ADD COLUMN nama_pelanggan VARCHAR(80) NULL AFTER pelayan_id;
+-- Cara pakai:
+--   1. Import file ini melalui phpMyAdmin (database db_cafe).
+--   2. Atur SMTP Gmail pada environment atau config/mail.local.php.
+--   3. Masuk dengan email Owner di bawah, lalu tambahkan akun lain dari
+--      menu "Kelola Akses" (khusus Owner).
+--
+-- Email Owner awal dapat diganti lewat environment OWNER_EMAIL sebelum
+-- aplikasi pertama kali dibuka, atau langsung dari halaman owner/user.php.
 
 CREATE DATABASE IF NOT EXISTS db_cafe
   DEFAULT CHARACTER SET utf8mb4
@@ -14,11 +19,17 @@ USE db_cafe;
 CREATE TABLE IF NOT EXISTS users (
   id INT AUTO_INCREMENT PRIMARY KEY,
   nama VARCHAR(100) NOT NULL,
-  username VARCHAR(50) NOT NULL UNIQUE,
-  password VARCHAR(255) NOT NULL,
-  role ENUM('admin','kasir','pelayan','dapur','umkm') NOT NULL,
+  email VARCHAR(190) NULL,
+  username VARCHAR(50) NULL,
+  password VARCHAR(255) NULL,
+  role ENUM('owner','admin','kasir','pelayan','dapur','umkm') NOT NULL,
   is_active TINYINT(1) NOT NULL DEFAULT 1,
+  last_login DATETIME NULL,
+  foto VARCHAR(255) NULL,
+  telepon VARCHAR(30) NULL,
+  bio VARCHAR(255) NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY uniq_users_email (email),
   INDEX idx_users_role (role)
 ) ENGINE=InnoDB;
 
@@ -31,7 +42,8 @@ CREATE TABLE IF NOT EXISTS meja (
   id INT AUTO_INCREMENT PRIMARY KEY,
   nomor VARCHAR(10) NOT NULL UNIQUE,
   kapasitas TINYINT UNSIGNED NOT NULL DEFAULT 4,
-  status ENUM('tersedia','terisi') NOT NULL DEFAULT 'tersedia'
+  status ENUM('tersedia','terisi') NOT NULL DEFAULT 'tersedia',
+  updated_at DATETIME NULL
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS mitra_umkm (
@@ -74,6 +86,14 @@ CREATE TABLE IF NOT EXISTS pesanan (
   pelayan_id INT NOT NULL,
   nama_pelanggan VARCHAR(80) NULL,
   status VARCHAR(20) NOT NULL DEFAULT 'Baru',
+  status_bayar VARCHAR(20) NOT NULL DEFAULT 'belum',
+  subtotal DECIMAL(12,2) NOT NULL DEFAULT 0,
+  diskon_persen DECIMAL(5,2) NOT NULL DEFAULT 0,
+  diskon_nominal DECIMAL(12,2) NOT NULL DEFAULT 0,
+  pajak_persen DECIMAL(5,2) NOT NULL DEFAULT 0,
+  pajak_nominal DECIMAL(12,2) NOT NULL DEFAULT 0,
+  service_persen DECIMAL(5,2) NOT NULL DEFAULT 0,
+  service_nominal DECIMAL(12,2) NOT NULL DEFAULT 0,
   total DECIMAL(12,2) NOT NULL DEFAULT 0,
   catatan TEXT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -81,6 +101,7 @@ CREATE TABLE IF NOT EXISTS pesanan (
   FOREIGN KEY (meja_id) REFERENCES meja(id) ON DELETE SET NULL,
   FOREIGN KEY (pelayan_id) REFERENCES users(id),
   INDEX idx_pesanan_status (status),
+  INDEX idx_pesanan_status_bayar (status_bayar),
   INDEX idx_pesanan_pelanggan (nama_pelanggan),
   INDEX idx_pesanan_tanggal (created_at)
 ) ENGINE=InnoDB;
@@ -103,14 +124,72 @@ CREATE TABLE IF NOT EXISTS pembayaran (
   id INT AUTO_INCREMENT PRIMARY KEY,
   pesanan_id INT NOT NULL,
   kasir_id INT NOT NULL,
+  shift_id INT NULL,
   nomor_struk VARCHAR(30) NOT NULL UNIQUE,
   metode ENUM('tunai','qris','transfer') NOT NULL DEFAULT 'tunai',
   jumlah_bayar DECIMAL(12,2) NOT NULL,
   kembalian DECIMAL(12,2) NOT NULL DEFAULT 0,
+  refund_nominal DECIMAL(12,2) NOT NULL DEFAULT 0,
+  refunded_at DATETIME NULL,
+  refund_by INT NULL,
+  refund_alasan VARCHAR(255) NULL,
   waktu_bayar DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   FOREIGN KEY (pesanan_id) REFERENCES pesanan(id),
   FOREIGN KEY (kasir_id) REFERENCES users(id),
-  INDEX idx_payment_order (pesanan_id)
+  FOREIGN KEY (refund_by) REFERENCES users(id) ON DELETE SET NULL,
+  INDEX idx_payment_order (pesanan_id),
+  INDEX idx_payment_time (waktu_bayar),
+  INDEX idx_payment_shift (shift_id),
+  INDEX idx_payment_refund (refunded_at)
+) ENGINE=InnoDB;
+
+-- Shift kasir: modal awal, total pembayaran per metode, dan rekonsiliasi kas.
+CREATE TABLE IF NOT EXISTS shift_kasir (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  kasir_id INT NOT NULL,
+  mulai DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  selesai DATETIME NULL,
+  saldo_awal DECIMAL(12,2) NOT NULL DEFAULT 0,
+  total_tunai DECIMAL(12,2) NOT NULL DEFAULT 0,
+  total_qris DECIMAL(12,2) NOT NULL DEFAULT 0,
+  total_transfer DECIMAL(12,2) NOT NULL DEFAULT 0,
+  total_refund DECIMAL(12,2) NOT NULL DEFAULT 0,
+  saldo_akhir_sistem DECIMAL(12,2) NOT NULL DEFAULT 0,
+  saldo_akhir_fisik DECIMAL(12,2) NOT NULL DEFAULT 0,
+  selisih DECIMAL(12,2) NOT NULL DEFAULT 0,
+  catatan VARCHAR(255) NULL,
+  status ENUM('buka','tutup') NOT NULL DEFAULT 'buka',
+  FOREIGN KEY (kasir_id) REFERENCES users(id),
+  INDEX idx_shift_kasir (kasir_id, status),
+  INDEX idx_shift_mulai (mulai)
+) ENGINE=InnoDB;
+
+-- Pengaturan cafe yang dapat diubah Owner (identitas, pajak, service, QRIS).
+CREATE TABLE IF NOT EXISTS pengaturan (
+  kunci VARCHAR(60) PRIMARY KEY,
+  nilai TEXT NULL,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+) ENGINE=InnoDB;
+
+-- Audit trail tindakan di luar perubahan status pesanan.
+CREATE TABLE IF NOT EXISTS log_aktivitas (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  user_id INT NULL,
+  modul VARCHAR(30) NOT NULL,
+  aksi VARCHAR(60) NOT NULL,
+  referensi VARCHAR(80) NULL,
+  keterangan VARCHAR(255) NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL,
+  INDEX idx_log_aktivitas_created (created_at),
+  INDEX idx_log_aktivitas_modul (modul, created_at)
+) ENGINE=InnoDB;
+
+-- Penomoran berurutan (disiapkan untuk pemakaian modul berikutnya).
+CREATE TABLE IF NOT EXISTS nomor_urut (
+  prefix VARCHAR(40) PRIMARY KEY,
+  nilai INT NOT NULL DEFAULT 0,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS log_pesanan (
@@ -127,28 +206,54 @@ CREATE TABLE IF NOT EXISTS log_pesanan (
   INDEX idx_log_created (created_at)
 ) ENGINE=InnoDB;
 
--- Data awal. Password semua akun demo: nama_role + 123
-INSERT IGNORE INTO users (id, nama, username, password, role, is_active) VALUES
-  (1, 'Naji', 'admin', '$2y$10$rF4602IBefTQFskTct/t0Oqmzb1JXZMTljxfgtwLxcP1N0QugNOEC', 'admin', 1),
-  (2, 'Iyyul', 'kasir', '$2y$10$Chp1ECoRGVaDuz8gNauP/OAddIa227LVqMbBSZFUAHAwG2Az1TuIa', 'kasir', 1),
-  (3, 'Raka Pratama', 'pelayan', '$2y$10$twetdg3Fei1HULy6AO4.6ONPnEQD62prHjGqnrMovJXkjJZ2bI2s.', 'pelayan', 1),
-  (4, 'Dimas Kitchen', 'dapur', '$2y$10$vUmQLSYUsQEC.ZTovGCUUeUXdXApJseBKFeXJtXoTyaM2lQA90qzK', 'dapur', 1),
-  (5, 'Rasa Rumahan', 'umkm', '$2y$10$aW6Y3hEXA8aPvBgwlfk3SudgmpPL5WU0NBsFeMa2ZUK2OLPyK.BHm', 'umkm', 1);
+-- OTP login: hanya hash kode yang disimpan, berlaku 10 menit.
+CREATE TABLE IF NOT EXISTS login_otp (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  email VARCHAR(190) NOT NULL,
+  code_hash VARCHAR(255) NOT NULL,
+  attempts TINYINT UNSIGNED NOT NULL DEFAULT 0,
+  consumed_at DATETIME NULL,
+  expires_at DATETIME NOT NULL,
+  ip VARCHAR(45) NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_otp_email (email),
+  INDEX idx_otp_ip (ip, created_at),
+  INDEX idx_otp_expires (expires_at)
+) ENGINE=InnoDB;
+
+-- Token "ingat perangkat ini": selector + hash validator, berlaku 30 hari.
+CREATE TABLE IF NOT EXISTS remember_tokens (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  user_id INT NOT NULL,
+  selector CHAR(18) NOT NULL,
+  token_hash CHAR(64) NOT NULL,
+  expires_at DATETIME NOT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  last_used_at DATETIME NULL,
+  UNIQUE KEY uniq_selector (selector),
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+  INDEX idx_remember_expires (expires_at)
+) ENGINE=InnoDB;
+
+-- Akun Owner awal. Ganti email ini melalui halaman Kelola Akses setelah
+-- berhasil masuk, atau set OWNER_EMAIL sebelum membuka aplikasi.
+INSERT IGNORE INTO users (nama, email, role, is_active)
+VALUES ('Owner', 'owner@kopinusa.id', 'owner', 1);
 
 INSERT IGNORE INTO kategori (id, nama) VALUES
   (1, 'Minuman'),
   (2, 'Makanan'),
   (3, 'Produk UMKM');
 
--- Meja 02 (pesanan 104), 07 (pesanan 101), 03 (pesanan 102), dan 09 (pesanan 105) terisi.
+-- Semua meja tersedia saat instalasi baru.
 INSERT IGNORE INTO meja (id, nomor, kapasitas, status) VALUES
-  (1, '01', 4, 'tersedia'), (2, '02', 4, 'terisi'), (3, '03', 6, 'terisi'),
+  (1, '01', 4, 'tersedia'), (2, '02', 4, 'tersedia'), (3, '03', 6, 'tersedia'),
   (4, '04', 4, 'tersedia'), (5, '05', 4, 'tersedia'), (6, '06', 4, 'tersedia'),
-  (7, '07', 4, 'terisi'), (8, '08', 4, 'tersedia'), (9, '09', 6, 'terisi'),
+  (7, '07', 4, 'tersedia'), (8, '08', 4, 'tersedia'), (9, '09', 6, 'tersedia'),
   (10, '10', 4, 'tersedia');
 
 INSERT IGNORE INTO mitra_umkm (id, user_id, nama_usaha, pemilik, kontak, komisi_persen, status) VALUES
-  (1, 5, 'Rasa Rumahan', 'Nadia Putri', '0812 3456 7890', 10.00, 'aktif'),
+  (1, NULL, 'Rasa Rumahan', 'Nadia Putri', '0812 3456 7890', 10.00, 'aktif'),
   (2, NULL, 'Bumi Snack', 'Fajar Nugroho', '0813 9087 6543', 12.00, 'aktif'),
   (3, NULL, 'Sari Buah', 'Lina Wulandari', '0857 4432 1109', 10.00, 'pending');
 
@@ -162,43 +267,17 @@ INSERT IGNORE INTO menu (id, kode, nama, kategori_id, harga, stok, foto, tipe, m
   (7, 'UMKM-002', 'Keripik Pisang', 3, 15000, 7, 'assets/img/menu/keripik-pisang.svg', 'umkm', 2, 'Keripik pisang renyah dengan bumbu yang pas.', 1),
   (8, 'UMKM-003', 'Es Citrus Lumut', 3, 16000, 16, 'assets/img/menu/es-citrus.svg', 'umkm', 3, 'Es markis lumpur-orange yang menyegarkan.', 1);
 
--- Alur linear satu status:
---   Dapur   : Baru -> Diterima -> Diproses -> Siap Saji
---   Pelayan : Siap Saji -> Menunggu Bayar (antar ke meja)
---   Kasir   : Menunggu Bayar -> Lunas (bayar + cetak struk)
--- Meja 02 dan 09 terisi oleh pesanan yang masih berjalan.
-INSERT IGNORE INTO pesanan (id, kode_pesanan, meja_id, tipe_pesanan, pelayan_id, nama_pelanggan, status, total, catatan, created_at) VALUES
-  (101, 'ORD-20260925-0101', 7, 'dine_in', 3, 'Bu Sari Wijaya', 'Menunggu Bayar', 50000, 'Tolong es sedikit lebih banyak.', DATE_SUB(NOW(), INTERVAL 24 MINUTE)),
-  (102, 'ORD-20260925-0102', 3, 'dine_in', 3, 'Kak Reza', 'Menunggu Bayar', 96000, 'Satu tanpa gula.', DATE_SUB(NOW(), INTERVAL 18 MINUTE)),
-  (103, 'ORD-20260925-0103', 5, 'dine_in', 3, 'Ibu Nur', 'Lunas', 60000, '', DATE_SUB(NOW(), INTERVAL 52 MINUTE)),
-  (104, 'ORD-20260925-0104', 2, 'dine_in', 3, 'Andi Saputra', 'Baru', 60000, '', DATE_SUB(NOW(), INTERVAL 31 MINUTE)),
-  (105, 'ORD-20260925-0105', 9, 'dine_in', 3, 'Bu Tuti Aminah', 'Diproses', 112000, 'Pedas level 2.', DATE_SUB(NOW(), INTERVAL 40 MINUTE)),
-  (106, 'ORD-20260925-0106', NULL, 'takeaway', 3, 'Pak Hendra', 'Diterima', 30000, 'Bungkus rapat.', DATE_SUB(NOW(), INTERVAL 42 MINUTE)),
-  (107, 'ORD-20260925-0107', 1, 'dine_in', 3, 'Dewi Lestari', 'Lunas', 78000, '', DATE_SUB(NOW(), INTERVAL 70 MINUTE));
-
-INSERT IGNORE INTO detail_pesanan (pesanan_id, menu_id, qty, harga_satuan, subtotal, catatan_item, status_item) VALUES
-  (101, 1, 1, 28000, 28000, '', 'Menunggu Bayar'),
-  (101, 4, 1, 22000, 22000, '', 'Siap Saji'),
-  (102, 1, 1, 28000, 28000, '', 'Menunggu Bayar'),
-  (102, 2, 1, 32000, 32000, '', 'Menunggu Bayar'),
-  (102, 6, 2, 18000, 36000, '', 'Siap Saji'),
-  (103, 3, 1, 30000, 30000, '', 'Siap Saji'),
-  (103, 7, 2, 15000, 30000, '', 'Siap Saji'),
-  (104, 1, 1, 28000, 28000, '', 'Baru'),
-  (104, 5, 1, 32000, 32000, '', 'Baru'),
-  (105, 2, 1, 32000, 32000, '', 'Diproses'),
-  (105, 5, 2, 32000, 64000, 'Pedas level 2', 'Diproses'),
-  (105, 8, 1, 16000, 16000, '', 'Siap Saji'),
-  (106, 3, 1, 30000, 30000, '', 'Diterima'),
-  (107, 1, 2, 28000, 56000, '', 'Siap Saji'),
-  (107, 4, 1, 22000, 22000, '', 'Siap Saji');
-
-INSERT IGNORE INTO pembayaran (id, pesanan_id, kasir_id, nomor_struk, metode, jumlah_bayar, kembalian, waktu_bayar) VALUES
-  (501, 103, 2, 'STR-20260925-0001', 'qris', 60000, 0, DATE_SUB(NOW(), INTERVAL 48 MINUTE)),
-  (502, 107, 2, 'STR-20260925-0002', 'tunai', 100000, 22000, DATE_SUB(NOW(), INTERVAL 66 MINUTE));
-
-INSERT IGNORE INTO log_pesanan (pesanan_id, user_id, aksi, status_lama, status_baru, keterangan, created_at) VALUES
-  (103, 2, 'Bayar pesanan', 'Menunggu Bayar', 'Lunas', 'qris', DATE_SUB(NOW(), INTERVAL 48 MINUTE)),
-  (101, 3, 'Ubah status', 'Siap Saji', 'Menunggu Bayar', 'Pesanan diantar, menunggu pembayaran di kasir', DATE_SUB(NOW(), INTERVAL 24 MINUTE)),
-  (104, 3, 'Buat pesanan', '-', 'Baru', 'Pelanggan: Andi Saputra', DATE_SUB(NOW(), INTERVAL 31 MINUTE)),
-  (106, 4, 'Ubah status', 'Baru', 'Diterima', 'Pesanan diterima dapur.', DATE_SUB(NOW(), INTERVAL 42 MINUTE));
+-- Nilai awal pengaturan cafe. Dapat diubah Owner dari menu Pengaturan.
+INSERT IGNORE INTO pengaturan (kunci, nilai) VALUES
+  ('nama_cafe', 'KOPI NUSA'),
+  ('alamat', 'Jl. Rasa Nusantara No. 08'),
+  ('telepon', ''),
+  ('footer_struk', 'Terima kasih sudah singgah. Setiap tegukan punya cerita.'),
+  ('pajak_persen', '0'),
+  ('service_persen', '0'),
+  ('diskon_maks_persen', '100'),
+  ('stok_minimum', '8'),
+  ('qris_image', ''),
+  ('logo_cafe', ''),
+  ('zona_waktu', 'Asia/Jakarta'),
+  ('schema_version', '5');

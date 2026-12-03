@@ -4,9 +4,9 @@ declare(strict_types=1);
 /**
  * Koneksi database aplikasi KOPI NUSA.
  *
- * Nilai dapat diubah melalui environment variable bila Laragon/J hosting
- * menggunakan kredensial yang berbeda. Aplikasi tetap bisa dibuka dalam
- * Mode Demo apabila MySQL belum dikonfigurasi.
+ * Nilai dapat diubah melalui environment variable bila Laragon/hosting
+ * menggunakan kredensial yang berbeda. Semua data aplikasi dibaca dari
+ * MySQL; tidak ada cadangan data demo di session.
  */
 function db(): ?PDO
 {
